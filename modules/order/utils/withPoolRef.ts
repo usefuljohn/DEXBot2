@@ -1,4 +1,4 @@
-import { lookupAsset, derivePrice as systemDerivePrice, deriveMarketPrice as systemDeriveMarketPrice } from './system.js';
+import { lookupAsset, derivePrice as systemDerivePrice, deriveMarketPrice as systemDeriveMarketPrice, derivePoolPrice as systemDerivePoolPrice } from './system.js';
 import { toFiniteNumber, isValidNumber } from '../format.js';
 import * as MathUtils from './math.js';
 import Logger from '../../order/logger.js';
@@ -128,9 +128,23 @@ export async function derivePriceWithPoolRef(
   symA: string,
   symB: string,
   mode: string,
-  poolRef: string | null | undefined
+  poolRef: any
 ): Promise<number | null> {
   const effectiveMode = (typeof mode === 'string' ? mode : 'auto').toLowerCase();
+
+  // Route object-based poolRef configs (cross-rate, multi-pool, structured single)
+  // through system.ts which handles normalizePoolRef, cross-rate, BTS bridging, etc.
+  if (poolRef && typeof poolRef === 'object') {
+    log.info(`derivePriceWithPoolRef: object poolRef detected for ${symA}/${symB}, routing through system engine`);
+    const p = await systemDerivePoolPrice(BitShares, symA, symB, poolRef);
+    if (p != null && p > 0) return p;
+    // Fall back to order book if mode allows
+    if (effectiveMode === 'auto') {
+      return systemDeriveMarketPrice(BitShares, symA, symB).catch(() => null);
+    }
+    return null;
+  }
+
   const override = poolRef ? withPoolRef(BitShares, poolRef) : null;
 
   if (override && effectiveMode !== 'book') {

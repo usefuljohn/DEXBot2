@@ -212,20 +212,147 @@ export const deriveMarketPrice = async (BitShares: any, symA: string, symB: stri
 };
 
 /**
- * Derive price from BitShares Liquidity Pool (AMM).
- * Returns price in B/A format (units of asset B per 1 unit of asset A).
- * Handles internal BitShares ID-based asset ordering (asset_a/asset_b).
- * 
- * @param {Object} BitShares - BitShares client instance
- * @param {string} symA - First asset symbol
- * @param {string} symB - Second asset symbol
- * @returns {Promise<number|null>} Derived pool price or null if unavailable
+ * Optional proxy pool reference.
+ * When provided to derivePoolPrice/derivePrice, the named pool (and its assets)
+ * are used for price discovery instead of querying for a pool that matches the
+ * bot's actual trading pair. Useful when no direct pool exists (e.g. pricing
+ * a BTS/XBTSX.USDC market from the BTS/XBTSX.USDT pool 1.19.48).
  */
-export const derivePoolPrice = async (BitShares: any, symA: string, symB: string): Promise<number | null> => {
+export interface PoolRefEntry {
+    poolId?: string | null;
+    assetA?: string | null;
+    assetB?: string | null;
+    weight?: number | null;
+    path?: (PoolRefEntry | string)[] | null;
+    symbol?: string | null;
+}
+
+export interface PoolRef {
+    poolId?: string | null;
+    assetA?: string | null;
+    assetB?: string | null;
+    pools?: PoolRefEntry[] | null;
+    weighting?: 'liquidity' | 'custom' | 'equal' | string | null;
+    mode?: 'single' | 'weighted_multi' | 'cross_rate' | string | null;
+    refA?: PoolRef | PoolRefEntry | (PoolRefEntry | string)[] | string | null;
+    refB?: PoolRef | PoolRefEntry | (PoolRefEntry | string)[] | string | null;
+    path?: (PoolRefEntry | string)[] | null;
+    symbol?: string | null;
+}
+
+function parsePoolRefString(item: string): PoolRefEntry | null {
+    const trimmed = item.trim();
+    if (!trimmed) return null;
+    if (trimmed.includes(':') || trimmed.includes('/')) {
+        const parts = trimmed.split(/[:/]/).map(s => s.trim());
+        if (parts.length === 2) {
+            return { assetA: parts[0], assetB: parts[1] };
+        } else if (parts.length === 3) {
+            const poolId = parts[0].startsWith('1.19.') ? parts[0] : `1.19.${parts[0]}`;
+            return { poolId, assetA: parts[1], assetB: parts[2] };
+        }
+    }
+    const poolId = trimmed.startsWith('1.19.') ? trimmed : `1.19.${trimmed}`;
+    return { poolId };
+}
+
+/**
+ * Normalise a raw pool-ref value from config into a PoolRef object, or null.
+ * Accepts string poolIds ("1.19.48" or "1.19.48, 1.19.43"), single objects, multi-pool arrays, or dual-sided cross-rate objects.
+ */
+function normalizePoolRef(raw: any): PoolRef | null {
+    if (!raw) return null;
+
+    if (typeof raw === 'string') {
+        const str = raw.trim();
+        if (!str || str.toLowerCase() === 'none' || str.toLowerCase() === 'null') return null;
+        if (str.includes(',')) {
+            const pools = str.split(',').map(parsePoolRefString).filter((p: PoolRefEntry | null): p is PoolRefEntry => p !== null);
+            if (pools.length === 0) return null;
+            return { pools, weighting: 'liquidity' };
+        }
+        const single = parsePoolRefString(str);
+        return single ? { poolId: single.poolId, assetA: single.assetA, assetB: single.assetB } : null;
+    }
+
+    if (Array.isArray(raw)) {
+        const pools = raw.map(item => {
+            if (typeof item === 'string') return parsePoolRefString(item);
+            if (typeof item === 'object' && item !== null) {
+                const pId = item.poolId != null ? String(item.poolId).trim() : null;
+                return {
+                    poolId: pId ? (pId.startsWith('1.19.') ? pId : `1.19.${pId}`) : null,
+                    assetA: item.assetA ? String(item.assetA).trim() : null,
+                    assetB: item.assetB ? String(item.assetB).trim() : null,
+                    weight: typeof item.weight === 'number' ? item.weight : null
+                };
+            }
+            return null;
+        }).filter((p: PoolRefEntry | null): p is PoolRefEntry => p !== null);
+        if (pools.length === 0) return null;
+        return { pools, weighting: 'liquidity' };
+    }
+
+    if (typeof raw === 'object') {
+        if (raw.refA !== undefined || raw.refB !== undefined || raw.mode === 'cross_rate') {
+            return {
+                mode: 'cross_rate',
+                refA: raw.refA ? normalizePoolRef(raw.refA) : null,
+                refB: raw.refB ? normalizePoolRef(raw.refB) : null,
+                weighting: raw.weighting || 'liquidity'
+            };
+        }
+
+        if (Array.isArray(raw.pools) && raw.pools.length > 0) {
+            const pools = raw.pools.map((item: any) => {
+                if (typeof item === 'string') return parsePoolRefString(item);
+                if (typeof item === 'object' && item !== null) {
+                    const pId = item.poolId != null ? String(item.poolId).trim() : null;
+                    return {
+                        poolId: pId ? (pId.startsWith('1.19.') ? pId : `1.19.${pId}`) : null,
+                        assetA: item.assetA ? String(item.assetA).trim() : null,
+                        assetB: item.assetB ? String(item.assetB).trim() : null,
+                        weight: typeof item.weight === 'number' ? item.weight : null
+                    };
+                }
+                return null;
+            }).filter((p: PoolRefEntry | null): p is PoolRefEntry => p !== null);
+            if (pools.length === 0) return null;
+            return { pools, weighting: raw.weighting || 'liquidity' };
+        }
+
+        const poolId = raw.poolId != null ? String(raw.poolId).trim() : null;
+        const assetA = raw.assetA != null ? String(raw.assetA).trim() : null;
+        const assetB = raw.assetB != null ? String(raw.assetB).trim() : null;
+        const normalized: PoolRef = {
+            poolId: poolId ? (poolId.startsWith('1.19.') ? poolId : `1.19.${poolId}`) : null,
+            assetA: assetA || null,
+            assetB: assetB || null,
+        };
+        if (!normalized.poolId && !normalized.assetA && !normalized.assetB) return null;
+        return normalized;
+    }
+
+    return null;
+}
+
+/**
+ * Helper to derive price and base asset liquidity for a single pool reference.
+ */
+async function deriveSinglePoolDetails(
+    BitShares: any,
+    symA: string,
+    symB: string,
+    ref?: PoolRefEntry | null
+): Promise<{ price: number; liquidity: number; poolId: string } | null> {
     try {
+        const effectiveSymA = ref?.assetA || symA;
+        const effectiveSymB = ref?.assetB || symB;
+        const pinnedPoolId  = ref?.poolId  || null;
+
         const [aMeta, bMeta] = await Promise.all([
-            lookupAsset(BitShares, symA),
-            lookupAsset(BitShares, symB)
+            lookupAsset(BitShares, effectiveSymA),
+            lookupAsset(BitShares, effectiveSymB)
         ]);
         if (!aMeta?.id || !bMeta?.id) return null;
 
@@ -233,7 +360,19 @@ export const derivePoolPrice = async (BitShares: any, symA: string, symB: string
         const cacheKey = [aMeta.id, bMeta.id].sort().join(':');
         const cachedPoolId = poolIdCache.get(cacheKey);
 
-        if (typeof BitShares.db?.get_liquidity_pools_by_both_assets === 'function') {
+        if (pinnedPoolId && typeof BitShares.db?.get_objects === 'function') {
+            try {
+                const [pool] = await BitShares.db.get_objects([pinnedPoolId]);
+                if (pool?.id) {
+                    chosen = pool;
+                    poolIdCache.set(cacheKey, pool.id);
+                }
+            } catch (e: any) {
+                systemLogger.warn(`deriveSinglePoolDetails: get_objects failed for pinned pool ${pinnedPoolId}: ${getErrorMessage(e)}`);
+            }
+        }
+
+        if (!chosen && typeof BitShares.db?.get_liquidity_pools_by_both_assets === 'function') {
             try {
                 const pools = await BitShares.db.get_liquidity_pools_by_both_assets(aMeta.id, bMeta.id);
                 if (Array.isArray(pools) && pools.length > 0) {
@@ -247,7 +386,7 @@ export const derivePoolPrice = async (BitShares: any, symA: string, symB: string
                     }
                 }
             } catch (e: any) {
-                systemLogger.debug(`derivePoolPrice: get_liquidity_pools_by_both_assets failed: ${getErrorMessage(e)}`);
+                systemLogger.debug(`deriveSinglePoolDetails: get_liquidity_pools_by_both_assets failed: ${getErrorMessage(e)}`);
             }
         }
 
@@ -274,8 +413,6 @@ export const derivePoolPrice = async (BitShares: any, symA: string, symB: string
                         const pools = await listFn(pageSize, startId);
                         if (!pools || pools.length === 0) break;
 
-                        // BitShares list_liquidity_pools is inclusive of startId.
-                        // Skip the first pool in subsequent pages to avoid duplicate processing.
                         const effectivePools = (startId === '1.19.0') ? pools : pools.slice(1);
                         if (effectivePools.length === 0) break;
 
@@ -296,7 +433,6 @@ export const derivePoolPrice = async (BitShares: any, symA: string, symB: string
                     }
 
                     if (allMatches.length) {
-                        // Select pool with highest balance for our assetA
                         chosen = allMatches.sort((a: any, b: any) => {
                             const getBal = (p: any) => toFiniteNumber(String(p.asset_a) === String(aMeta.id) ? p.balance_a : p.balance_b);
                             return getBal(b) - getBal(a);
@@ -304,7 +440,7 @@ export const derivePoolPrice = async (BitShares: any, symA: string, symB: string
                         poolIdCache.set(cacheKey, chosen.id);
                     }
                 } catch (e: any) {
-                    systemLogger.warn(`derivePoolPrice: pool pagination failed: ${getErrorMessage(e) || e}`);
+                    systemLogger.warn(`deriveSinglePoolDetails: pool pagination failed: ${getErrorMessage(e) || e}`);
                 }
             }
         }
@@ -316,19 +452,16 @@ export const derivePoolPrice = async (BitShares: any, symA: string, symB: string
                 const [full] = await BitShares.db.get_objects([chosen.id]);
                 if (full) chosen = full;
             } catch (e: any) {
-                systemLogger.debug(`derivePoolPrice: get_objects failed for pool ${chosen.id}: ${getErrorMessage(e)}`);
+                systemLogger.debug(`deriveSinglePoolDetails: get_objects failed for pool ${chosen.id}: ${getErrorMessage(e)}`);
             }
         }
 
         let amtA: any = null, amtB: any = null;
         if (isValidNumber(chosen.balance_a) && isValidNumber(chosen.balance_b)) {
-            // Pools store assets ordered by ID: lower ID is always first (asset_a)
             const aIdNum = toFiniteNumber(String(aMeta.id).split('.')[2]);
             const bIdNum = toFiniteNumber(String(bMeta.id).split('.')[2]);
             const aIsFirst = aIdNum < bIdNum;
 
-            // If config's assetA has lower ID, it's the pool's first asset (asset_a)
-            // Otherwise, our assetA corresponds to pool's second asset (asset_b)
             if (aIsFirst) {
                 amtA = toFiniteNumber(chosen.balance_a);
                 amtB = toFiniteNumber(chosen.balance_b);
@@ -350,12 +483,175 @@ export const derivePoolPrice = async (BitShares: any, symA: string, symB: string
         const floatA = MathUtils.blockchainToFloat(amtA, aMeta.precision);
         const floatB = MathUtils.blockchainToFloat(amtB, bMeta.precision);
 
-        // Return B/A orientation to match market price format
         const finalPrice = floatB > 0 ? floatB / floatA : null;
-        if (finalPrice) {
-            systemLogger.info(`derivePoolPrice: ${symA}/${symB} pool=${chosen.id} amtA=${amtA}(prec=${aMeta.precision}) amtB=${amtB}(prec=${bMeta.precision}) -> finalPrice(B/A)=${finalPrice.toFixed(8)}`);
+        if (!finalPrice) return null;
+
+        return { price: finalPrice, liquidity: floatA, poolId: chosen.id };
+    } catch (err: any) {
+        systemLogger.warn(`deriveSinglePoolDetails failed for ${symA}/${symB}: ${getErrorMessage(err)}`);
+        return null;
+    }
+}
+
+/**
+ * Helper to derive asset price in anchor units (default USD) using a given poolRef config.
+ * Automatically bridges through BTS if assetSym is not directly traded in the proxy pool.
+ */
+async function deriveAssetAnchorPrice(BitShares: any, assetSym: string, ref: PoolRef | null): Promise<number | null> {
+    const isUsdAsset = (s: string) => ['USD', 'USDT', 'XBTSX.USDT', 'HONEST.USD', 'XBTSX.USDC'].includes(s.toUpperCase());
+    if (isUsdAsset(assetSym)) {
+        return 1.0;
+    }
+
+    // Check if ref directly includes assetSym in its configured pool assets
+    const isDirectMatch = (r: PoolRef | null): boolean => {
+        if (!r) return false;
+        if (r.assetA === assetSym || r.assetB === assetSym) return true;
+        if (Array.isArray(r.pools)) {
+            return r.pools.some((p: any) => p?.assetA === assetSym || p?.assetB === assetSym);
         }
-        return finalPrice;
+        return false;
+    };
+
+    if (ref && isDirectMatch(ref)) {
+        const directPrice = await derivePoolPrice(BitShares, assetSym, ref.assetB || 'USD', ref).catch(() => null);
+        if (directPrice && directPrice > 0) return directPrice;
+    }
+
+    // If assetSym is not directly in the ref pool, bridge via BTS
+    if (assetSym !== 'BTS') {
+        const btsPriceOfAsset = await derivePoolPrice(BitShares, assetSym, 'BTS').catch(() => null);
+        if (btsPriceOfAsset && btsPriceOfAsset > 0) {
+            const usdPriceOfBts = ref
+                ? await derivePoolPrice(BitShares, 'BTS', ref.assetB || 'USD', ref).catch(() => null)
+                : await derivePoolPrice(BitShares, 'BTS', 'USD').catch(() => null);
+
+            if (usdPriceOfBts && usdPriceOfBts > 0) {
+                const usdPriceOfAsset = btsPriceOfAsset * usdPriceOfBts;
+                systemLogger.info(`deriveAssetAnchorPrice: ${assetSym} via BTS bridge -> btsPrice=${btsPriceOfAsset.toFixed(8)}, btsUsd=${usdPriceOfBts.toFixed(8)} -> usdPrice=${usdPriceOfAsset.toFixed(8)}`);
+                return usdPriceOfAsset;
+            }
+        }
+    }
+
+    // Direct fallback
+    if (ref) {
+        const fallbackPrice = await derivePoolPrice(BitShares, assetSym, ref.assetB || 'USD', ref).catch(() => null);
+        if (fallbackPrice && fallbackPrice > 0) return fallbackPrice;
+    }
+
+    const defaultPoolP = await derivePoolPrice(BitShares, assetSym, 'USD').catch(() => null);
+    if (defaultPoolP && defaultPoolP > 0) return defaultPoolP;
+
+    return null;
+}
+
+/**
+ * Derive cross-rate price for symA / symB using dual-sided poolRef configuration.
+ * Price is derived in standard quote format (units of symB per 1 unit of symA).
+ */
+async function deriveCrossRatePrice(
+    BitShares: any,
+    symA: string,
+    symB: string,
+    refA: PoolRef | null,
+    refB: PoolRef | null
+): Promise<number | null> {
+    try {
+        const [priceA, priceB] = await Promise.all([
+            deriveAssetAnchorPrice(BitShares, symA, refA),
+            deriveAssetAnchorPrice(BitShares, symB, refB)
+        ]);
+
+        if (!priceA || priceA <= 0) {
+            systemLogger.warn(`deriveCrossRatePrice: failed to derive anchor price for side A (${symA})`);
+            return null;
+        }
+
+        if (!priceB || priceB <= 0) {
+            systemLogger.warn(`deriveCrossRatePrice: failed to derive anchor price for side B (${symB})`);
+            return null;
+        }
+
+        // Cross-rate (units of B per 1 unit of A) = priceA / priceB
+        const crossRate = priceA / priceB;
+        systemLogger.info(`deriveCrossRatePrice: ${symA}/${symB} derived via dual-sided cross-rate: priceA(${symA})=${priceA.toFixed(8)}, priceB(${symB})=${priceB.toFixed(8)} -> crossRate(B/A)=${crossRate.toFixed(8)}`);
+        return crossRate;
+    } catch (err: any) {
+        systemLogger.warn(`deriveCrossRatePrice failed for ${symA}/${symB}: ${getErrorMessage(err)}`);
+        return null;
+    }
+}
+
+/**
+ * Derive price from BitShares Liquidity Pool (AMM).
+ * Supports single proxy pools, multi-pool weighted averages, and dual-sided cross-rate LPs.
+ */
+export const derivePoolPrice = async (BitShares: any, symA: string, symB: string, poolRef?: PoolRef | string | any): Promise<number | null> => {
+    try {
+        const ref = normalizePoolRef(poolRef);
+
+        // Dual-sided cross-rate calculation path
+        if (ref?.mode === 'cross_rate' || ref?.refA || ref?.refB) {
+            return await deriveCrossRatePrice(BitShares, symA, symB, normalizePoolRef(ref.refA), normalizePoolRef(ref.refB));
+        }
+
+        // Multi-pool calculation path
+        if (ref?.pools && ref.pools.length > 0) {
+            const results = await Promise.all(
+                ref.pools.map(async (entry) => {
+                    const res = await deriveSinglePoolDetails(BitShares, symA, symB, entry);
+                    if (!res) return null;
+                    return { entry, res };
+                })
+            );
+
+            const valid = results.filter((r): r is { entry: PoolRefEntry; res: { price: number; liquidity: number; poolId: string } } => r !== null);
+            if (valid.length === 0) return null;
+
+            if (valid.length === 1) {
+                const single = valid[0];
+                systemLogger.info(`derivePoolPrice (multi-pool fallback to single): ${symA}/${symB} pool=${single.res.poolId} -> finalPrice=${single.res.price.toFixed(8)}`);
+                return single.res.price;
+            }
+
+            const weighting = (ref.weighting || 'liquidity').toLowerCase();
+            let weightedPriceSum = 0;
+            let totalWeight = 0;
+
+            const breakdown: string[] = [];
+            for (const item of valid) {
+                let w = 1;
+                if (weighting === 'custom' && typeof item.entry.weight === 'number' && item.entry.weight > 0) {
+                    w = item.entry.weight;
+                } else if (weighting === 'equal') {
+                    w = 1;
+                } else {
+                    // Default: 'liquidity' weighting based on base asset reserve depth
+                    w = item.res.liquidity > 0 ? item.res.liquidity : 1;
+                }
+
+                weightedPriceSum += item.res.price * w;
+                totalWeight += w;
+                breakdown.push(`${item.res.poolId}=${item.res.price.toFixed(6)} (w=${w.toFixed(2)})`);
+            }
+
+            if (totalWeight <= 0) return null;
+            const finalPrice = weightedPriceSum / totalWeight;
+
+            systemLogger.info(`derivePoolPrice (multi-pool weighted): ${symA}/${symB} [${valid.length} pools: ${breakdown.join(', ')}] -> finalWeightedPrice(B/A)=${finalPrice.toFixed(8)} (${weighting})`);
+            return finalPrice;
+        }
+
+        // Single pool calculation path
+        const single = await deriveSinglePoolDetails(BitShares, symA, symB, ref || undefined);
+        if (!single) return null;
+
+        const effectiveSymA = ref?.assetA || symA;
+        const effectiveSymB = ref?.assetB || symB;
+        const refNote = ref ? ` [poolRef: pool=${ref.poolId ?? 'auto'} assets=${effectiveSymA}/${effectiveSymB}]` : '';
+        systemLogger.info(`derivePoolPrice: ${symA}/${symB}${refNote} pool=${single.poolId} -> finalPrice(B/A)=${single.price.toFixed(8)}`);
+        return single.price;
     } catch (err: any) {
         systemLogger.warn(`derivePoolPrice failed for ${symA}/${symB}: ${getErrorMessage(err)}`);
         return null;
@@ -367,23 +663,24 @@ export const derivePoolPrice = async (BitShares: any, symA: string, symB: string
  * Attempts pool or market derivation based on mode, with fallback chain.
  * 
  * @param {Object} BitShares - BitShares client instance
-  * @param {string} symA - First asset symbol
-  * @param {string} symB - Second asset symbol
-  * @param {string} [mode='auto'] - Derivation mode: "pool", "book", or "auto" (pool → book).
-  * @returns {Promise<number|null>} Derived price or null if all methods fail
-  */
- let _derivePriceTestHook: ((...args: any[]) => any) | null = null;
+ * @param {string} symA - First asset symbol
+ * @param {string} symB - Second asset symbol
+ * @param {string} [mode='auto'] - Derivation mode: "pool", "book", or "auto" (pool → book).
+ * @param {any} [poolRef] - Optional pinned pool ID or structured poolRef configuration.
+ * @returns {Promise<number|null>} Derived price or null if all methods fail
+ */
+let _derivePriceTestHook: ((...args: any[]) => any) | null = null;
 
- /**
-  * Test-only seam: compiled ESM exports cannot be monkey-patched, so tests
-  * install a hook here to short-circuit price derivation (offline runs).
-  */
- export const setDerivePriceTestHook = (fn: ((...args: any[]) => any) | null): void => {
-     _derivePriceTestHook = fn;
- };
+/**
+ * Test-only seam: compiled ESM exports cannot be monkey-patched, so tests
+ * install a hook here to short-circuit price derivation (offline runs).
+ */
+export const setDerivePriceTestHook = (fn: ((...args: any[]) => any) | null): void => {
+    _derivePriceTestHook = fn;
+};
 
- export const derivePrice = async (BitShares: any, symA: string, symB: string, mode: string = 'auto'): Promise<number | null> => {
-    if (_derivePriceTestHook) return await _derivePriceTestHook(BitShares, symA, symB, mode);
+export const derivePrice = async (BitShares: any, symA: string, symB: string, mode: string = 'auto', poolRef?: PoolRef | string | any): Promise<number | null> => {
+    if (_derivePriceTestHook) return await _derivePriceTestHook(BitShares, symA, symB, mode, poolRef);
     mode = String(mode).toLowerCase();
     const validModes = new Set(['pool', 'book', 'auto']);
 
@@ -393,7 +690,7 @@ export const derivePoolPrice = async (BitShares: any, symA: string, symB: string
     }
 
     if (mode === 'pool') {
-        return await derivePoolPrice(BitShares, symA, symB).catch(_debugLogAndNull('pool', symA, symB));
+        return await derivePoolPrice(BitShares, symA, symB, poolRef).catch(_debugLogAndNull('pool', symA, symB));
     }
 
     if (mode === 'book') {
@@ -402,7 +699,7 @@ export const derivePoolPrice = async (BitShares: any, symA: string, symB: string
 
     // mode === 'auto': pool preferred, market fallback
     let poolP: number | null = null;
-    poolP = await derivePoolPrice(BitShares, symA, symB).catch(_debugLogAndNull('auto/pool', symA, symB));
+    poolP = await derivePoolPrice(BitShares, symA, symB, poolRef).catch(_debugLogAndNull('auto/pool', symA, symB));
     if (poolP != null && poolP > 0) return poolP;
 
     const m = await deriveMarketPrice(BitShares, symA, symB).catch(_debugLogAndNull('auto/book', symA, symB));

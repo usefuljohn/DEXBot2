@@ -860,31 +860,105 @@ async function askStartPrice(promptText: string, defaultValue?: any): Promise<an
 }
 
 /**
- * Prompts the user for an optional pool ID to pin price derivation.
- * Enter a pool ID (e.g. 48 or 1.19.48) to set/change the pin, or enter
- * "none" / "clear" to remove it. Blank input keeps the current value.
+ * Prompts the user for an optional pool ID or poolRef configuration to pin price derivation.
+ * Supports:
+ *   - Single pool ID: "1.19.48" or "48"
+ *   - Multi-pool weighted average: "1.19.48, 1.19.43" or "1.19.48:BTS:XBTSX.USDT, 1.19.43:BTS:HONEST.USD"
+ *   - Cross-rate dual-sided or full JSON configuration object
+ *   - "none" to clear
  * @param {string} promptText - The prompt text to display.
- * @param {string|null|undefined} [currentValue] - The current poolRef value.
- * @returns {Promise<string|null|symbol>} Pool ID, null (cleared), or '\x1b' on ESC.
+ * @param {any} [defaultValue] - The current poolRef value.
+ * @returns {Promise<any>} The poolRef value, null (cleared), or '\x1b' on ESC.
  */
-async function askPoolRef(promptText: string, currentValue?: string | null | undefined): Promise<any> {
+async function askPoolRef(promptText: string, defaultValue?: any): Promise<any> {
+    const formatDisplay = (val: any): string => {
+        if (!val) return 'none';
+        if (typeof val === 'string') return val;
+        if (typeof val === 'object') {
+            if (val.mode === 'cross_rate' || val.refA || val.refB) {
+                const descA = val.refA ? formatDisplay(val.refA) : 'default';
+                const descB = val.refB ? formatDisplay(val.refB) : 'default';
+                return `cross-rate [refA: ${descA}, refB: ${descB}]`;
+            }
+            if (Array.isArray(val.pools)) {
+                return `${val.pools.length} pools (${val.pools.map((p: any) => p.poolId || `${p.assetA || '?'}/${p.assetB || '?'}`).join(', ')})`;
+            }
+            const parts = [];
+            if (val.poolId) parts.push(`pool=${val.poolId}`);
+            if (val.assetA || val.assetB) parts.push(`assets=${val.assetA || '?'}/${val.assetB || '?'}`);
+            return parts.join(' ') || JSON.stringify(val);
+        }
+        return 'none';
+    };
+
     while (true) {
-        const suffix = currentValue ? ` [${currentValue}]` : ' [none]';
-        const raw = (await readInput(`${promptText}${suffix} (none to clear): `)).trim();
+        const shownDefault = formatDisplay(defaultValue);
+        const raw = (await readInput(`${promptText} [${shownDefault}]: `)).trim();
         if (raw === '\x1b') return '\x1b';
-        if (!raw) return currentValue || null;
+        if (!raw) return defaultValue ?? null;
 
         const lower = raw.toLowerCase();
-        if (lower === 'none' || lower === 'clear' || lower === 'off' || lower === 'no') {
-            return null;
+        if (lower === 'none' || lower === 'null' || lower === 'off' || lower === 'no') return null;
+
+        if (raw.startsWith('{') || raw.startsWith('[')) {
+            try {
+                return JSON.parse(raw);
+            } catch {
+                console.log('Invalid JSON for poolRef.');
+                continue;
+            }
         }
 
-        const normalized = raw.startsWith('1.19.') ? raw : `1.19.${raw}`;
-        const parts = normalized.split('.');
-        if (parts.length === 3 && parts[0] === '1' && parts[1] === '19' && /^\d+$/.test(parts[2])) {
-            return normalized;
+        if (raw.includes(',')) {
+            const items = raw.split(',').map(s => s.trim()).filter(Boolean);
+            const pools = items.map(item => {
+                if (item.includes(':') || item.includes('/')) {
+                    const parts = item.split(/[:/]/).map(s => s.trim());
+                    if (parts.length === 2) {
+                        return { assetA: parts[0], assetB: parts[1] };
+                    } else if (parts.length === 3) {
+                        const poolId = parts[0].startsWith('1.19.') ? parts[0] : `1.19.${parts[0]}`;
+                        return { poolId, assetA: parts[1], assetB: parts[2] };
+                    }
+                }
+                const poolId = item.startsWith('1.19.') ? item : `1.19.${item}`;
+                return { poolId };
+            });
+            return {
+                pools,
+                weighting: 'liquidity'
+            };
         }
-        console.log('Invalid — enter a pool number (e.g. 48), full ID (e.g. 1.19.48), or "none" to clear.');
+
+        if (raw.includes(':') || raw.includes('/')) {
+            const parts = raw.split(/[:/]/).map(s => s.trim());
+            if (parts.length === 2) {
+                const existing = typeof defaultValue === 'object' && defaultValue ? defaultValue : {};
+                return {
+                    ...existing,
+                    assetA: parts[0],
+                    assetB: parts[1]
+                };
+            } else if (parts.length === 3) {
+                const poolId = parts[0].startsWith('1.19.') ? parts[0] : `1.19.${parts[0]}`;
+                return {
+                    poolId,
+                    assetA: parts[1],
+                    assetB: parts[2]
+                };
+            }
+        }
+
+        if (/^(1\.19\.)?\d+$/.test(raw)) {
+            const poolId = raw.startsWith('1.19.') ? raw : `1.19.${raw}`;
+            const existing = typeof defaultValue === 'object' && defaultValue ? defaultValue : {};
+            return {
+                ...existing,
+                poolId
+            };
+        }
+
+        console.log('Format: "1.19.48", "1.19.48, 1.19.43", "1.19.48:BTS:XBTSX.USDT, 1.19.43:BTS:HONEST.USD", "none", or JSON.');
     }
 }
 
@@ -963,7 +1037,8 @@ async function promptBotData(base = {}) {
              console.log(`\n${COLORS.bold}--- Bot Editor: ` + (data.name || 'New Bot') + ` ---${COLORS.reset}`);
              console.log(`${COLORS.yellowBold}1) Pair:${COLORS.reset}       ${COLORS.red}${data.assetA || '?'} / ${data.assetB || '?'} ${COLORS.reset}`);
              console.log(`${COLORS.yellowBold}2) Identity:${COLORS.reset}   ${COLORS.orange}Name:${COLORS.reset} ${data.name || '?'} , ${COLORS.orange}Account:${COLORS.reset} ${data.preferredAccount || '?'} , ${COLORS.orange}Active:${COLORS.reset} ${colorBooleanFlag(data.active, true)}, ${COLORS.orange}DryRun:${COLORS.reset} ${colorBooleanFlag(data.dryRun, false)}`);
-             console.log(`${COLORS.yellowBold}3) Price:${COLORS.reset}      ${COLORS.orange}Range:${COLORS.reset} [${colorPriceRangeValue(data.minPrice)} - ${colorPriceRangeValue(data.maxPrice)}], ${COLORS.orange}Start:${COLORS.reset} ${colorStartPriceValue(data.startPrice)}, ${COLORS.orange}Pool:${COLORS.reset} ${data.poolRef || 'none'}, ${COLORS.orange}GridPrice:${COLORS.reset} ${colorGridPriceValue(data.gridPrice, data.startPrice)}`);
+             const poolRefStr = data.poolRef ? (typeof data.poolRef === 'object' ? (Array.isArray(data.poolRef.pools) ? `${data.poolRef.pools.length} pools (${data.poolRef.pools.map((p: any) => p.poolId || `${p.assetA || '?'}/${p.assetB || '?'}`).join(', ')})` : (data.poolRef.poolId || `${data.poolRef.assetA || '?'}/${data.poolRef.assetB || '?'}`)) : data.poolRef) : 'none';
+             console.log(`${COLORS.yellowBold}3) Price:${COLORS.reset}      ${COLORS.orange}Range:${COLORS.reset} [${colorPriceRangeValue(data.minPrice)} - ${colorPriceRangeValue(data.maxPrice)}], ${COLORS.orange}Start:${COLORS.reset} ${colorStartPriceValue(data.startPrice)}, ${COLORS.orange}PoolRef:${COLORS.reset} ${poolRefStr}, ${COLORS.orange}GridPrice:${COLORS.reset} ${colorGridPriceValue(data.gridPrice, data.startPrice)}`);
              console.log(`${COLORS.yellowBold}4) Grid:${COLORS.reset}       ${COLORS.orange}Weights:${COLORS.reset} (S:${data.weightDistribution.sell}, B:${data.weightDistribution.buy}), ${COLORS.orange}Incr:${COLORS.reset} ${data.incrementPercent}%, ${COLORS.orange}Spread:${COLORS.reset} ${data.targetSpreadPercent}%`);
              console.log(`${COLORS.yellowBold}5) Funding:${COLORS.reset}    ${COLORS.orange}Sell:${COLORS.reset} ${colorPercentageInput(data.botFunds.sell)}, ${COLORS.orange}Buy:${COLORS.reset} ${colorPercentageInput(data.botFunds.buy)} | ${COLORS.orange}Orders:${COLORS.reset} (S:${data.activeOrders.sell}, B:${data.activeOrders.buy})`);
              console.log('--------------------------------------------------');

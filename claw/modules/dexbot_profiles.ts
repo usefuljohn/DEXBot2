@@ -25,7 +25,7 @@ const KNOWN_BOT_KEYS = new Set([
   'active', 'activeOrders', 'assetA', 'assetAId', 'assetB', 'assetBId',
   'botFunds', 'debtPolicy', 'dryRun', 'gridPrice',
   'incrementPercent', 'maxPrice',
-  'minPrice', 'name', 'preferredAccount', 'startPrice', 'strategy',
+  'minPrice', 'name', 'poolRef', 'preferredAccount', 'startPrice', 'strategy',
   'targetSpreadPercent', 'weightDistribution',
   // Added by normalization
   'botIndex', 'botKey'
@@ -45,6 +45,7 @@ const BOT_SETTINGS_TRIGGER_KEYS = new Set([
   'incrementPercent',
   'maxPrice',
   'minPrice',
+  'poolRef',
   'preferredAccount',
   'startPrice',
   'strategy',
@@ -350,7 +351,22 @@ function validateBotSettingsValue(field: any, value: any, errors: any[]) {
       }
       break;
 
-
+    case 'poolRef':
+      if (value !== undefined && value !== null) {
+        if (typeof value !== 'string' && typeof value !== 'object') {
+          push('poolRef must be a pool ID string (e.g. "1.19.48" or "1.19.48, 1.19.43"), or a poolRef configuration object');
+          break;
+        }
+        if (typeof value === 'object' && !Array.isArray(value)) {
+          const knownPoolRefKeys = new Set(['poolId', 'assetA', 'assetB', 'pools', 'weighting', 'mode', 'refA', 'refB', 'path', 'symbol']);
+          for (const k of Object.keys(value)) {
+            if (!knownPoolRefKeys.has(k)) {
+              push(`poolRef has unknown property "${k}"`);
+            }
+          }
+        }
+      }
+      break;
 
     case 'weightDistribution':
       if (!isPlainObject(value)) {

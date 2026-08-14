@@ -114,6 +114,7 @@ export interface BotSettings {
     strategy?: string;
     targetSpreadPercent?: number;
     weightDistribution?: { sell?: number; buy?: number };
+    poolRef?: any;
     botIndex?: number;
     botKey?: string;
 }
